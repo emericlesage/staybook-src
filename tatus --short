@@ -1,0 +1,145 @@
+warning: in the working copy of '.github/workflows/front.yml', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/.github/workflows/front.yml b/.github/workflows/front.yml[m
+[1mindex cfe15c2..21a8aa2 100644[m
+[1m--- a/.github/workflows/front.yml[m
+[1m+++ b/.github/workflows/front.yml[m
+[36m@@ -1,7 +1,11 @@[m
+[31m-# CI du front StayBook : à chaque push sur main qui touche front/,[m
+[31m-#   1. construire l'image (amd64 + arm64) et la pousser sur GitHub Container Registry (ghcr.io) ;[m
+[31m-#   2. écrire le nouveau tag dans overlays/dev/kustomization.yaml du dépôt GitOps (commit + push).[m
+[31m-# Argo CD fait le reste : c'est lui, et lui seul, qui déploie (modèle pull).[m
+[32m+[m[32m# CI/CD du front StayBook — TP 3 : le pipeline du TP 2, avec un étage sécurité.[m
+[32m+[m[32m#[m
+[32m+[m[32m#   1. securite-code     avant de construire : le Dockerfile et les secrets oubliés dans le dépôt[m
+[32m+[m[32m#   2. build-scan-push   construire → scanner l'image → (si elle passe) publier → inventaire → signer[m
+[32m+[m[32m#   3. update-gitops     écrire le nouveau tag dans overlays/dev du dépôt GitOps (inchangé)[m
+[32m+[m[32m#[m
+[32m+[m[32m# Une étape de sécurité qui échoue arrête tout : l'image n'est pas publiée, rien n'est déployé.[m
+[32m+[m[32m# Les actions sont épinglées par SHA de commit : un tag (v4) peut être déplacé par un attaquant, pas un SHA.[m
+ name: front[m
+ [m
+ on:[m
+[36m@@ -9,24 +13,53 @@[m [mon:[m
+     branches: [main][m
+     paths:[m
+       - "front/**"[m
+[32m+[m[32m      - ".trivyignore"[m
+       - ".github/workflows/front.yml"[m
+   workflow_dispatch:[m
+ [m
+ env:[m
+[31m-  GITOPS_REPO: ${{ github.repository_owner }}/staybook-gitops[m
+[32m+[m[32m  # Par défaut <votre-login>/staybook-gitops ; modifiable par une variable de dépôt GITOPS_REPO[m
+[32m+[m[32m  GITOPS_REPO: ${{ vars.GITOPS_REPO || format('{0}/staybook-gitops', github.repository_owner) }}[m
+[32m+[m[32m  TRIVY_VERSION: v0.77.0[m
+[32m+[m[32m  SEVERITES: HIGH,CRITICAL            # ce qui bloque le pipeline[m
+[32m+[m
+[32m+[m[32mpermissions: {}                       # aucun droit par défaut : chaque job demande les siens[m
+ [m
+ jobs:[m
+[31m-  build-push:[m
+[31m-    name: CI — construire et publier l'image[m
+[32m+[m[32m  securite-code:[m
+[32m+[m[32m    name: Sécurité 1/2 — Dockerfile et secrets[m
+     runs-on: ubuntu-latest[m
+     permissions:[m
+       contents: read[m
+[31m-      packages: write[m
+[32m+[m[32m    steps:[m
+[32m+[m[32m      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1[m
+[32m+[m
+[32m+[m[32m      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567   # v0.3.1[m
+[32m+[m[32m        with:[m
+[32m+[m[32m          version: ${{ env.TRIVY_VERSION }}[m
+[32m+[m
+[32m+[m[32m      - name: Dockerfile — mauvaises configurations[m
+[32m+[m[32m        run: trivy config --severity "$SEVERITES" --exit-code 1 front/[m
+[32m+[m
+[32m+[m[32m      - name: Dépôt — secrets oubliés (tokens, clés, mots de passe)[m
+[32m+[m[32m        if: ${{ !cancelled() }}       # exécuté même si l'étape précédente a échoué : on veut tout voir d'un coup[m
+[32m+[m[32m        run: trivy fs --scanners secret --exit-code 1 .[m
+[32m+[m
+[32m+[m[32m  build-scan-push:[m
+[32m+[m[32m    name: Sécurité 2/2 — construire, scanner, publier, signer[m
+[32m+[m[32m    needs: securite-code[m
+[32m+[m[32m    runs-on: ubuntu-latest[m
+[32m+[m[32m    permissions:[m
+[32m+[m[32m      contents: read[m
+[32m+[m[32m      packages: write                 # publier l'image sur ghcr.io[m
+[32m+[m[32m      security-events: write          # envoyer le rapport dans l'onglet Security[m
+[32m+[m[32m      id-token: write                 # prouver à Sigstore « je suis ce workflow » (signature sans clé)[m
+     outputs:[m
+       image: ${{ steps.meta.outputs.image }}[m
+       tag: ${{ steps.meta.outputs.tag }}[m
+[32m+[m[32m      digest: ${{ steps.push.outputs.digest }}[m
+     steps:[m
+[31m-      - uses: actions/checkout@v4[m
+[32m+[m[32m      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1[m
+ [m
+       - name: Nom de l'image et tag (= commit)[m
+         id: meta[m
+[36m@@ -35,31 +68,77 @@[m [mjobs:[m
+           echo "image=ghcr.io/${owner}/staybook-front" >> "$GITHUB_OUTPUT"[m
+           echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"[m
+ [m
+[31m-      - uses: docker/setup-qemu-action@v3        # pour construire l'image arm64 sur un runner amd64[m
+[31m-      - uses: docker/setup-buildx-action@v3[m
+[32m+[m[32m      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1     # v4.4.0[m
+[32m+[m[32m      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069   # v4.4.1[m
+[32m+[m
+[32m+[m[32m      # --- construire SANS publier : l'image reste sur le runner tant qu'elle n'est pas scannée[m
+[32m+[m[32m      - name: Build local (pour le scan)[m
+[32m+[m[32m        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc   # v7.4.0[m
+[32m+[m[32m        with:[m
+[32m+[m[32m          context: ./front[m
+[32m+[m[32m          load: true[m
+[32m+[m[32m          tags: staybook-front:scan[m
+ [m
+[32m+[m[32m      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567   # v0.3.1[m
+[32m+[m[32m        with:[m
+[32m+[m[32m          version: ${{ env.TRIVY_VERSION }}[m
+[32m+[m
+[32m+[m[32m      # --- le rapport complet part dans l'onglet Security, que l'image passe ou non[m
+[32m+[m[32m      - name: Scan de l'image — rapport SARIF[m
+[32m+[m[32m        run: trivy image --format sarif --output trivy-image.sarif staybook-front:scan[m
+[32m+[m
+[32m+[m[32m      - name: Envoyer le rapport dans l'onglet Security[m
+[32m+[m[32m        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934   # v4.39.5[m
+[32m+[m[32m        continue-on-error: true       # l'onglet Security n'existe que sur les dépôts publics[m
+[32m+[m[32m        with:[m
+[32m+[m[32m          sarif_file: trivy-image.sarif[m
+[32m+[m[32m          category: trivy-image[m
+[32m+[m
+[32m+[m[32m      # --- LA BARRIÈRE : une faille haute ou critique qui a un correctif disponible arrête le pipeline[m
+[32m+[m[32m      - name: Scan de l'image — barrière[m
+[32m+[m[32m        run: |[m
+[32m+[m[32m          trivy image --severity "$SEVERITES" --ignore-unfixed --ignorefile .trivyignore \[m
+[32m+[m[32m            --exit-code 1 staybook-front:scan[m
+[32m+[m
+[32m+[m[32m      # --- à partir d'ici, l'image a passé la barrière[m
+       - name: Connexion à ghcr.io[m
+[31m-        uses: docker/login-action@v3[m
+[32m+[m[32m        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550   # v4.8.0[m
+         with:[m
+           registry: ghcr.io[m
+           username: ${{ github.actor }}[m
+           password: ${{ secrets.GITHUB_TOKEN }}[m
+ [m
+[31m-      - name: Build et push[m
+[31m-        uses: docker/build-push-action@v6[m
+[32m+[m[32m      - name: Build multi-architecture et push[m
+[32m+[m[32m        id: push[m
+[32m+[m[32m        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc   # v7.4.0[m
+         with:[m
+           context: ./front[m
+           platforms: linux/amd64,linux/arm64[m
+           push: true[m
+[32m+[m[32m          provenance: false           # un seul manifeste par architecture : plus simple à signer et à vérifier[m
+           tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}[m
+ [m
+[32m+[m[32m      - name: Inventaire de l'image (SBOM, format CycloneDX)[m
+[32m+[m[32m        run: trivy image --format cyclonedx --output sbom.cdx.json staybook-front:scan[m
+[32m+[m
+[32m+[m[32m      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2[m
+[32m+[m[32m        with:[m
+[32m+[m[32m          name: sbom
